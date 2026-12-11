@@ -1,0 +1,235 @@
+"""Streamlit dashboard: Bengaluru Urban Heat Island Prediction & Monitoring System."""
+import base64
+import io
+import os
+
+import folium
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+from streamlit_folium import st_folium
+
+from PIL import Image
+
+import core
+
+st.set_page_config(page_title="Bengaluru UHI Monitor", page_icon="🌡️", layout="wide")
+API_URL = os.getenv("UHI_API_URL", "http://127.0.0.1:8000")
+ss = st.session_state
+ss.setdefault("custom", [])
+ss.setdefault("sel", "Koramangala")
+ss.setdefault("ver", 0)
+ss.setdefault("last_q", "")
+
+
+def bump():
+    ss.ver += 1
+
+
+@st.cache_data(ttl=600, show_spinner="Fetching weather and running the model…")
+def load(zones):
+    mode, wx = core.fetch_weather(list(zones))
+    return mode, core.analyse(list(zones), wx)
+
+
+def actions(r):
+    a = []
+    if r["green"] < 15: a.append(f"Low green cover ({r['green']}%): plant native shade trees, target +10–15% canopy.")
+    if r["built"] > 80: a.append(f"Dense built-up ({r['built']}%): cool-roof coatings and green roofs.")
+    if r["pop"] >= 12: a.append("High population density: shaded bus stops, drinking-water points, cooling shelters.")
+    if r["built"] < 50: a.append("Semi-rural: protect existing trees, tanks and lakes from paving.")
+    return a + ["Light-coloured permeable pavements; revive nearby lakes for evaporative cooling."]
+
+
+def heat_surface(res, lo, hi, w=90, h=120):
+    """Inverse-distance interpolation of zone temperatures -> transparent PNG (blue = cool, red = hot)."""
+    lats = np.linspace(13.35, 12.65, h)[:, None, None]
+    lons = np.linspace(77.35, 77.85, w)[None, :, None]
+    zl, zo, zt = (np.array([x[k] for x in res]) for k in ("lat", "lon", "t"))
+    wgt = 1 / ((lats - zl) ** 2 + (lons - zo) ** 2 + 1e-4)
+    f = np.clip(((wgt * zt).sum(-1) / wgt.sum(-1) - lo) / max(hi - lo, 0.1), 0, 1)
+    rgba = np.stack([np.clip(f * 2, 0, 1), 1 - np.abs(2 * f - 1), np.clip(1 - f * 2, 0, 1), np.full(f.shape, 0.55)], -1)
+    buf = io.BytesIO()
+    Image.fromarray((rgba * 255).astype("uint8"), "RGBA").save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+zones = tuple(core.ZONES + ss.custom)
+mode, res = load(zones)
+names = [r["name"] for r in res]
+rural = [x["t"] for x in res if "(Rural)" in x["name"]]
+base_t = sum(rural) / len(rural)  # rural baseline temperature
+if ss.sel not in names:
+    ss.sel = names[0]
+
+# ---------- header ----------
+h1, h2 = st.columns([4, 1])
+h1.title("Bengaluru Urban Heat Island Monitor")
+h1.caption("AI-based prediction · Random Forest + live weather feed · SDG 11 · SDG 3")
+live = mode == "Live API"
+h2.markdown(f"<div style='margin-top:1.6rem;text-align:right'><span style='background:{'#2e9e5b' if live else '#e0a800'};"
+            f"color:#fff;padding:5px 12px;border-radius:14px;font-size:13px'>● {mode}</span></div>", unsafe_allow_html=True)
+
+with st.expander("Model Performance & Data Sources"):
+    info = core.train()
+    c = st.columns(3)
+    for col, (k, v) in zip(c, info["metrics"].items()):
+        col.metric(k + " (hold-out)", f"{v:.3f}")
+    imp = pd.Series(info["importances"]).sort_values()
+    fig = go.Figure(go.Bar(x=imp.values, y=imp.index, orientation="h", marker_color="#1971c2"))
+    fig.update_layout(title="Random Forest feature importances", height=260, margin=dict(l=0, r=0, t=40, b=0))
+    st.plotly_chart(fig, use_container_width=True)
+    st.markdown(
+        f"- **Model:** Random Forest (150 trees) trained on {info['n_train']:,} simulated samples, evaluated on {info['n_test']:,}. "
+        "Metrics measure fit to the simulated UHI relation, **not** field validation.\n"
+        "- **Weather:** Open-Meteo hourly forecast (live mode); deterministic diurnal simulation if the API is unreachable.\n"
+        "- **LST / NDVI / NDBI:** proxies derived from zone land cover; replace with Landsat/MODIS extraction for final validation.\n"
+        "- **Zone attributes:** approximate green, built-up and population values.")
+
+top, kpi, alert = st.container(), st.container(), st.container()
+c_map, c_tbl = st.columns([3, 2])
+
+# ---------- zone ranking (processed first so every panel reads one selection) ----------
+df = pd.DataFrame([{"Zone": r["name"], "Temp °C": round(r["t"], 1), "Feels °C": round(r["f"], 1),
+                    "UHI vs rural °C": round(r["t"] - base_t, 1), "Risk": core.risk(r["f"])[0], "Resilience": r["ri"]} for r in res])
+rank = df.sort_values("Temp °C", ascending=False).reset_index(drop=True)
+with c_tbl:
+    st.subheader("Zone ranking")
+    ev = st.dataframe(rank, hide_index=True, height=430, on_select="rerun", selection_mode="single-row", key=f"tbl{ss.ver}")
+    if ev.selection.rows:
+        ss.sel = rank.loc[ev.selection.rows[0], "Zone"]
+
+# ---------- search + selector ----------
+with top:
+    a, b = st.columns(2)
+    q = a.text_input("Search a locality (Bengaluru Urban / Rural)", placeholder="e.g. Sarjapur, Hoskote, Yelahanka", key=f"q{ss.ver}").strip()
+    if q and q != ss.last_q:
+        ss.last_q = q
+        hit = next((n for n in names if q.lower() in n.lower()), None)
+        if hit is None:
+            z = core.geocode(q)
+            if z is None:
+                a.error("Locality not found in Bengaluru Urban/Rural.")
+            else:
+                ss.custom.append(z)
+                hit = z[0]
+        if hit:
+            ss.sel = hit
+            bump()
+            st.rerun()
+    b.selectbox("Selected locality", names, key="sel", on_change=bump)
+
+r = next(x for x in res if x["name"] == ss.sel)
+
+# ---------- KPIs ----------
+hot = max(res, key=lambda x: x["t"])
+cool = min(res, key=lambda x: x["t"])
+with kpi:
+    k = st.columns(4)
+    k[0].metric("City average", f"{sum(x['t'] for x in res) / len(res):.1f} °C")
+    k[1].metric("Hottest zone", f"{hot['t']:.1f} °C", hot["name"], delta_color="off")
+    k[2].metric("UHI intensity", f"{hot['t'] - cool['t']:.1f} °C", "hottest − coolest", delta_color="off")
+    k[3].metric("Peak feels-like (24 h)", f"{max(x['peak'] for x in res):.1f} °C")
+with alert:
+    top3 = sorted(res, key=lambda x: -x["t"])[:3]
+    st.warning("**Hotspot alert:** " + " · ".join(f"{x['name']} {x['t']:.1f} °C" for x in top3))
+
+# ---------- map ----------
+with c_map:
+    m = folium.Map(location=[r["lat"], r["lon"]], zoom_start=13, tiles="OpenStreetMap")
+    folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                     attr="Esri, Maxar", name="Satellite (Esri)").add_to(m)
+    lo, hi = cool["t"], hot["t"]
+    folium.raster_layers.ImageOverlay(image=heat_surface(res, lo, hi), bounds=[[12.65, 77.35], [13.35, 77.85]],
+                                      opacity=1, name="Predicted heat surface (relative)").add_to(m)
+    for x in res:
+        hue = 240 - 240 * (x["t"] - lo) / max(hi - lo, 0.1)
+        rn_, rc_ = core.risk(x["f"])
+        pop = (f"<div style='font-family:sans-serif;min-width:190px'><b style='font-size:14px'>{x['name']}</b><br>"
+               f"<span style='background:{rc_};color:#fff;padding:1px 8px;border-radius:8px;font-size:11px'>{rn_}</span>"
+               f"<table style='font-size:12px;margin-top:6px'><tr><td>Air temp</td><td><b>{x['t']:.1f} °C</b></td></tr>"
+               f"<tr><td>Feels-like</td><td><b>{x['f']:.1f} °C</b></td></tr>"
+               f"<tr><td>UHI vs rural</td><td><b>{x['t'] - base_t:+.1f} °C</b></td></tr>"
+               f"<tr><td>Green / Built-up</td><td>{x['green']}% / {x['built']}%</td></tr>"
+               f"<tr><td>Resilience</td><td>{x['ri']}/100</td></tr></table></div>")
+        folium.CircleMarker([x["lat"], x["lon"]], radius=14 if x["name"] == ss.sel else 10, color="#fff", weight=2, fill=True,
+                            fill_color=f"hsl({hue:.0f},80%,50%)", fill_opacity=0.9, tooltip=x["name"],
+                            popup=folium.Popup(pop, show=x["name"] == ss.sel, max_width=260)).add_to(m)
+    folium.LayerControl().add_to(m)
+    st_folium(m, height=470, use_container_width=True, key=f"map-{ss.sel}", returned_objects=[])
+
+# ---------- where urban heat differs ----------
+st.subheader("Where urban heat differs most (vs rural baseline)")
+u = pd.DataFrame({"Zone": [x["name"] for x in res], "UHI": [x["t"] - base_t for x in res]}).sort_values("UHI")
+fig = go.Figure(go.Bar(x=u["UHI"], y=u["Zone"], orientation="h",
+                       marker_color=["#c92a2a" if z == ss.sel else "#e8590c" if v > 0 else "#2e9e5b" for z, v in zip(u["Zone"], u["UHI"])]))
+fig.update_layout(height=max(320, 22 * len(u)), margin=dict(l=0, r=0, t=10, b=0), xaxis_title="°C above (+) / below (−) rural baseline")
+st.plotly_chart(fig, use_container_width=True)
+
+# ---------- forecast + selected area ----------
+f1, f2 = st.columns(2)
+with f1:
+    st.subheader(f"24-hour AI forecast: {r['name']}")
+    fig = go.Figure([go.Scatter(x=r["labels"], y=r["ser_t"], name="Air temp °C", line_color="#e8590c"),
+                     go.Scatter(x=r["labels"], y=r["ser_f"], name="Feels-like °C", line_color="#1971c2")])
+    fig.update_layout(height=320, margin=dict(l=0, r=0, t=10, b=0), legend=dict(orientation="h", y=-0.2))
+    st.plotly_chart(fig, use_container_width=True)
+with f2:
+    st.subheader(f"Selected area: {r['name']}")
+    pk = next(x for x in res if x["name"].startswith("Cubbon"))
+    s = st.columns(4)
+    s[0].metric("Air temp", f"{r['t']:.1f} °C")
+    s[1].metric("Feels-like", f"{r['f']:.1f} °C")
+    s[2].metric("vs Cubbon Park", f"{r['t'] - pk['t']:+.1f} °C")
+    s[3].metric("Resilience", f"{r['ri']}/100")
+    rn, rc = core.risk(r["f"])
+    st.markdown(f"<span style='background:{rc};color:#fff;padding:2px 10px;border-radius:10px'>{rn}</span> "
+                f"Green {r['green']}% · Built-up {r['built']}% · Pop ≈ {r['pop']}k/km²", unsafe_allow_html=True)
+    st.markdown(f"**Urban heat island:** {r['t'] - base_t:+.1f} °C vs rural baseline ({base_t:.1f} °C, {len(rural)} rural zones).")
+    st.markdown("\n".join(f"- {t}" for t in actions(r)))
+    st.link_button("Open in Google Maps satellite", f"https://www.google.com/maps/@{r['lat']},{r['lon']},16z/data=!3m1!1e3")
+
+# ---------- cooling-impact simulator ----------
+st.subheader(f"Cooling-impact simulator: {r['name']}")
+opts = {"trees": "Tree canopy +15%", "roofs": "Cool / white roofs", "pavements": "Cool pavements", "water": "Lake / water-body restoration"}
+cc = st.columns(4)
+picks = [k for (k, label), col in zip(opts.items(), cc) if col.checkbox(label, key=f"sim_{k}")]
+nt, nf, drop, nri = core.simulate(r, picks)
+sm = st.columns(5)
+sm[0].metric("New air temp", f"{nt:.1f} °C", f"{-drop:.2f} °C" if drop else None, delta_color="inverse")
+sm[1].metric("New feels-like", f"{nf:.1f} °C", f"{-drop:.2f} °C" if drop else None, delta_color="inverse")
+sm[2].metric("Cooling drop", f"{drop:.2f} °C")
+sm[3].metric("Resilience index", f"{nri}/100", f"{nri - r['ri']:+d}" if nri != r["ri"] else None)
+sm[4].metric("Interventions", len(picks))
+fig = go.Figure([go.Bar(name="Before", x=["Air temp", "Feels-like"], y=[r["t"], r["f"]], marker_color="#e8590c"),
+                 go.Bar(name="After", x=["Air temp", "Feels-like"], y=[nt, nf], marker_color="#2e9e5b")])
+fig.update_layout(barmode="group", height=300, yaxis_title="°C", margin=dict(l=0, r=0, t=10, b=0))
+fig.update_yaxes(range=[min(r["f"], nf, r["t"], nt) - 3, max(r["f"], r["t"]) + 1])
+st.plotly_chart(fig, use_container_width=True)
+st.caption("Cooling figures are literature-based estimates scaled by built-up density, not measurements.")
+
+# ---------- hardware ----------
+with st.container(border=True):
+    try:
+        dev = requests.get(f"{API_URL}/api/sensor/latest", timeout=0.6).json()
+        status = f"Device online: {dev['temp']:.1f} °C / {dev['hum']:.0f} %" if "temp" in dev else "API reachable, awaiting first reading"
+    except Exception:
+        status = "API offline (start `uvicorn api:app`)"
+    st.markdown(f"**IoT Hardware Ready (ESP32 + DHT22 API Schema)**  ·  {status}")
+    st.code('POST /api/sensor\n{"device_id": "esp32-01", "temp": 31.2, "hum": 54, "feels": 32.8}', language="json")
+
+# ---------- cautions + SDG ----------
+st.subheader("Cautions & SDG alignment")
+c1, c2 = st.columns(2)
+c1.markdown("**Health cautions: SDG 3 Good Health & Well-being**\n"
+            "- Drink water every 30–45 minutes; avoid outdoor work 12–4 pm.\n"
+            "- Wear light, loose, light-coloured clothing; use a cap or umbrella.\n"
+            "- Check on elderly people, children, outdoor workers; never leave anyone in a parked vehicle.\n"
+            "- Headache, dizziness, cramps or confusion: move to shade, cool down, seek medical help.")
+c2.markdown("**Planner measures: SDG 11 Sustainable Cities · SDG 13 Climate Action**\n"
+            "- Street trees, pocket forests, shaded footpaths; protect and restore lakes and tanks.\n"
+            "- Cool roofs, green roofs and light permeable pavements.\n"
+            "- Wind corridors between towers; reduce waste heat via public transport and efficient cooling.\n"
+            "- Heat-action plans, cooling shelters and monitoring that tracks the effect of each intervention.")
