@@ -2,6 +2,7 @@
 import base64
 import io
 import os
+from datetime import datetime
 
 import folium
 import numpy as np
@@ -55,6 +56,49 @@ def heat_surface(res, lo, hi, w=90, h=120):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+OFFLINE_S = 30  # the ESP32 posts every 5 s; no reading for 30 s means offline
+
+
+def fetch(path, timeout=0.8):
+    try:
+        return requests.get(f"{API_URL}{path}", timeout=timeout).json()
+    except Exception:
+        return None
+
+
+@st.fragment(run_every=5)  # only this panel refreshes every 5 s, the rest of the page is untouched
+def live_sensor(zone, z):
+    d = fetch("/api/sensor/latest")
+    if d is None:
+        st.warning("Sensor API is offline. Start it with: uvicorn api:app --host 0.0.0.0 --port 8000")
+        return
+    if "temp" not in d:
+        st.info("API is running. Waiting for the first ESP32 reading…")
+        return
+    online = d["age_s"] <= OFFLINE_S
+    color = "#2e9e5b" if online else "#c92a2a"
+    label = f"● Online · updated {d['age_s']:.0f} s ago" if online else f"● Offline · last reading {d['age_s'] / 60:.1f} min ago"
+    st.markdown(f"<span style='background:{color};color:#fff;padding:3px 12px;border-radius:12px;font-size:13px'>{label}</span> "
+                f"&nbsp; device <b>{d['device_id']}</b>", unsafe_allow_html=True)
+    c = st.columns(5)
+    c[0].metric("Sensor temp", f"{d['temp']:.1f} °C")
+    c[1].metric("Humidity", f"{d['hum']:.0f} %")
+    c[2].metric("Feels-like", f"{d['feels']:.1f} °C" if d.get("feels") is not None else "n/a")
+    c[3].metric(f"vs model ({zone})", f"{d['temp'] - z['t']:+.1f} °C")
+    c[4].metric("vs weather base (API)", f"{d['temp'] - z['api_t']:+.1f} °C")
+    st.caption("Both comparisons use air temperature. A positive 'vs weather base' value is local heat the forecast grid does not see. "
+               "The sensor should be shaded and ventilated, and calibrated against a reference thermometer.")
+    h = fetch("/api/sensor/history?limit=120") or []
+    if len(h) > 1:
+        x = [datetime.fromtimestamp(p["ts"]) for p in h]
+        fig = go.Figure([go.Scatter(x=x, y=[p["temp"] for p in h], name="Sensor °C", line_color="#c92a2a"),
+                         go.Scatter(x=x, y=[p["hum"] for p in h], name="Humidity %", line_color="#1971c2", yaxis="y2")])
+        fig.add_hline(y=z["t"], line_dash="dot", line_color="#6c757d", annotation_text=f"model: {zone}")
+        fig.update_layout(height=240, margin=dict(l=0, r=0, t=10, b=0), legend=dict(orientation="h", y=-0.25),
+                          yaxis=dict(title="°C"), yaxis2=dict(title="%", overlaying="y", side="right", showgrid=False))
+        st.plotly_chart(fig, use_container_width=True)
+
+
 zones = tuple(core.ZONES + ss.custom)
 mode, res = load(zones)
 if mode != "Live API":
@@ -96,7 +140,7 @@ with st.expander("Model Performance & Data Sources"):
         "- **Estimated:** zone green, built-up and population values; LST / NDVI / NDBI are proxies from land cover. "
         "Searched localities get land cover estimated from distance to the city core.")
 
-top, kpi, alert = st.container(), st.container(), st.container()
+top, kpi, alert, live_c = st.container(), st.container(), st.container(), st.container()
 c_map, c_tbl = st.columns([3, 2])
 
 # ---------- zone ranking (processed first so every panel reads one selection) ----------
@@ -145,6 +189,17 @@ with alert:
     top3 = sorted(urban, key=lambda x: -x["t"])[:3]
     st.warning("**Hotspot alert:** " + " · ".join(f"{x['name']} {x['t']:.1f} °C" for x in top3))
 
+# ---------- live ground sensor ----------
+sd = fetch("/api/sensor/latest", 0.6)
+sensor_fresh = bool(sd) and "temp" in sd and sd.get("age_s", 1e9) <= OFFLINE_S
+ss.setdefault("sensor_zone", ss.sel)
+if ss.sensor_zone not in names:
+    ss.sensor_zone = names[0]
+with live_c:
+    st.subheader("Live ground sensor (ESP32 + DHT22)")
+    st.selectbox("Zone where the sensor is placed", names, key="sensor_zone")
+    live_sensor(ss.sensor_zone, next(x for x in res if x["name"] == ss.sensor_zone))
+
 # ---------- map ----------
 with c_map:
     lo, hi = min(x["t"] for x in res), max(x["t"] for x in res)
@@ -170,6 +225,11 @@ with c_map:
         folium.CircleMarker([x["lat"], x["lon"]], radius=14 if x["name"] == ss.sel else 10, color="#fff", weight=2, fill=True,
                             fill_color=f"hsl({hue:.0f},80%,50%)", fill_opacity=0.9, tooltip=x["name"],
                             popup=folium.Popup(pop, show=x["name"] == ss.sel, max_width=280)).add_to(m)
+    if sensor_fresh:  # control point: ground sensor shown at its zone
+        sz = next(x for x in res if x["name"] == ss.sensor_zone)
+        folium.Marker([sz["lat"], sz["lon"]], icon=folium.Icon(color="black", icon="info-sign"),
+                      tooltip="ESP32 ground sensor",
+                      popup=f"<b>ESP32 sensor</b><br>{sd['temp']:.1f} °C · {sd['hum']:.0f} %<br>model: {sz['t']:.1f} °C<br>{sd['age_s']:.0f} s ago").add_to(m)
     folium.LayerControl().add_to(m)
     st_folium(m, height=470, use_container_width=True, key=f"map-{ss.sel}", returned_objects=[])
 
@@ -228,14 +288,9 @@ fig.update_yaxes(range=[min(r["f"], nf, r["t"], nt) - 3, max(r["f"], r["t"]) + 1
 st.plotly_chart(fig, use_container_width=True)
 st.caption("Cooling figures are literature-based estimates scaled by built-up density, not measurements.")
 
-# ---------- hardware ----------
-with st.container(border=True):
-    try:
-        dev = requests.get(f"{API_URL}/api/sensor/latest", timeout=0.6).json()
-        status = f"Device online: {dev['temp']:.1f} °C / {dev['hum']:.0f} %" if "temp" in dev else "API reachable, awaiting first reading"
-    except Exception:
-        status = "API offline (start `uvicorn api:app`)"
-    st.markdown(f"**IoT Hardware Ready (ESP32 + DHT22 API Schema)**  ·  {status}")
+# ---------- hardware schema ----------
+with st.expander("ESP32 + DHT22 API schema"):
+    st.markdown("The firmware sends one reading every 5 s. Live values appear in **Live ground sensor** near the top.")
     st.code('POST /api/sensor\n{"device_id": "esp32-01", "temp": 31.2, "hum": 54, "feels": 32.8}', language="json")
 
 # ---------- cautions + SDG ----------
