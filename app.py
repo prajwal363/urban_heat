@@ -9,9 +9,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
-from streamlit_folium import st_folium
-
 from PIL import Image
+from streamlit_folium import st_folium
 
 import core
 
@@ -58,19 +57,25 @@ def heat_surface(res, lo, hi, w=90, h=120):
 
 zones = tuple(core.ZONES + ss.custom)
 mode, res = load(zones)
+if mode != "Live API":
+    load.clear()  # never keep a fallback result in the cache: retry the live API on the next run
 names = [r["name"] for r in res]
-rural = [x["t"] for x in res if "(Rural)" in x["name"]]
-base_t = sum(rural) / len(rural)  # rural baseline temperature
+urban = [x for x in res if x["kind"] == "urban"]  # city-wide KPIs use these only
+n_rural = sum(1 for x in res if x["kind"] == "rural")
+base_t = float(np.mean([x["t"] for x in res if x["kind"] == "rural"]))  # rural mean temperature (display only)
 if ss.sel not in names:
     ss.sel = names[0]
 
 # ---------- header ----------
-h1, h2 = st.columns([4, 1])
+h1, h2 = st.columns([3, 2])
 h1.title("Bengaluru Urban Heat Island Monitor")
-h1.caption("AI-based prediction · Random Forest + live weather feed · SDG 11 · SDG 3")
+h1.caption("AI-based prediction · Random Forest + weather forecast feed · SDG 11 · SDG 3")
 live = mode == "Live API"
-h2.markdown(f"<div style='margin-top:1.6rem;text-align:right'><span style='background:{'#2e9e5b' if live else '#e0a800'};"
-            f"color:#fff;padding:5px 12px;border-radius:14px;font-size:13px'>● {mode}</span></div>", unsafe_allow_html=True)
+h2.markdown(
+    "<div style='margin-top:1.6rem;text-align:right'>"
+    f"<span style='background:{'#2e9e5b' if live else '#e0a800'};color:#fff;padding:5px 12px;border-radius:14px;font-size:13px'>● Weather: {mode}</span> "
+    "<span style='background:#6c757d;color:#fff;padding:5px 12px;border-radius:14px;font-size:13px'>Urban model: simulated training</span></div>",
+    unsafe_allow_html=True)
 
 with st.expander("Model Performance & Data Sources"):
     info = core.train()
@@ -81,19 +86,23 @@ with st.expander("Model Performance & Data Sources"):
     fig = go.Figure(go.Bar(x=imp.values, y=imp.index, orientation="h", marker_color="#1971c2"))
     fig.update_layout(title="Random Forest feature importances", height=260, margin=dict(l=0, r=0, t=40, b=0))
     st.plotly_chart(fig, use_container_width=True)
+    cells = {(x["grid_lat"], x["grid_lon"]) for x in res if x["grid_lat"] is not None}
     st.markdown(
-        f"- **Model:** Random Forest (150 trees) trained on {info['n_train']:,} simulated samples, evaluated on {info['n_test']:,}. "
-        "Metrics measure fit to the simulated UHI relation, **not** field validation.\n"
-        "- **Weather:** Open-Meteo hourly forecast (live mode); deterministic diurnal simulation if the API is unreachable.\n"
-        "- **LST / NDVI / NDBI:** proxies derived from zone land cover; replace with Landsat/MODIS extraction for final validation.\n"
-        "- **Zone attributes:** approximate green, built-up and population values.")
+        "**What is real, modeled and estimated**\n"
+        "- **Real:** base temperature, feels-like, humidity and wind from the Open-Meteo forecast (gridded model data, not station observations)"
+        + (f"; {len(res)} zones map to {len(cells)} distinct weather grid cells, so nearby zones can share the same base value.\n" if cells else ".\n")
+        + f"- **Modeled:** the urban offset from a Random Forest trained on {info['n_train']:,} *simulated* samples (evaluated on {info['n_test']:,}); "
+        "metrics measure fit to the simulated relation, **not** field validation.\n"
+        "- **Estimated:** zone green, built-up and population values; LST / NDVI / NDBI are proxies from land cover. "
+        "Searched localities get land cover estimated from distance to the city core.")
 
 top, kpi, alert = st.container(), st.container(), st.container()
 c_map, c_tbl = st.columns([3, 2])
 
 # ---------- zone ranking (processed first so every panel reads one selection) ----------
 df = pd.DataFrame([{"Zone": r["name"], "Temp °C": round(r["t"], 1), "Feels °C": round(r["f"], 1),
-                    "UHI vs rural °C": round(r["t"] - base_t, 1), "Risk": core.risk(r["f"])[0], "Resilience": r["ri"]} for r in res])
+                    "Base °C (API)": round(r["api_t"], 1), "UHI vs rural °C (model)": round(r["uhi_model"], 1),
+                    "Risk": core.risk(r["f"])[0], "Resilience": r["ri"]} for r in res])
 rank = df.sort_values("Temp °C", ascending=False).reset_index(drop=True)
 with c_tbl:
     st.subheader("Zone ranking")
@@ -123,50 +132,55 @@ with top:
 
 r = next(x for x in res if x["name"] == ss.sel)
 
-# ---------- KPIs ----------
-hot = max(res, key=lambda x: x["t"])
-cool = min(res, key=lambda x: x["t"])
+# ---------- KPIs (urban zones only, so searches, rural towns and the park do not shift them) ----------
+uhot = max(urban, key=lambda x: x["t"])
+ucool = min(urban, key=lambda x: x["t"])
 with kpi:
     k = st.columns(4)
-    k[0].metric("City average", f"{sum(x['t'] for x in res) / len(res):.1f} °C")
-    k[1].metric("Hottest zone", f"{hot['t']:.1f} °C", hot["name"], delta_color="off")
-    k[2].metric("UHI intensity", f"{hot['t'] - cool['t']:.1f} °C", "hottest − coolest", delta_color="off")
-    k[3].metric("Peak feels-like (24 h)", f"{max(x['peak'] for x in res):.1f} °C")
+    k[0].metric("City average (urban zones)", f"{sum(x['t'] for x in urban) / len(urban):.1f} °C")
+    k[1].metric("Hottest urban zone", f"{uhot['t']:.1f} °C", uhot["name"], delta_color="off")
+    k[2].metric("Spread across urban zones", f"{uhot['t'] - ucool['t']:.1f} °C", "hottest − coolest", delta_color="off")
+    k[3].metric("Peak feels-like (24 h)", f"{max(x['peak'] for x in urban):.1f} °C")
 with alert:
-    top3 = sorted(res, key=lambda x: -x["t"])[:3]
+    top3 = sorted(urban, key=lambda x: -x["t"])[:3]
     st.warning("**Hotspot alert:** " + " · ".join(f"{x['name']} {x['t']:.1f} °C" for x in top3))
 
 # ---------- map ----------
 with c_map:
+    lo, hi = min(x["t"] for x in res), max(x["t"] for x in res)
     m = folium.Map(location=[r["lat"], r["lon"]], zoom_start=13, tiles="OpenStreetMap")
     folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
                      attr="Esri, Maxar", name="Satellite (Esri)").add_to(m)
-    lo, hi = cool["t"], hot["t"]
     folium.raster_layers.ImageOverlay(image=heat_surface(res, lo, hi), bounds=[[12.65, 77.35], [13.35, 77.85]],
                                       opacity=1, name="Predicted heat surface (relative)").add_to(m)
     for x in res:
         hue = 240 - 240 * (x["t"] - lo) / max(hi - lo, 0.1)
         rn_, rc_ = core.risk(x["f"])
-        pop = (f"<div style='font-family:sans-serif;min-width:190px'><b style='font-size:14px'>{x['name']}</b><br>"
+        est = " <i>(est.)</i>" if x["est"] else ""
+        pop = (f"<div style='font-family:sans-serif;min-width:210px'><b style='font-size:14px'>{x['name']}</b><br>"
                f"<span style='background:{rc_};color:#fff;padding:1px 8px;border-radius:8px;font-size:11px'>{rn_}</span>"
-               f"<table style='font-size:12px;margin-top:6px'><tr><td>Air temp</td><td><b>{x['t']:.1f} °C</b></td></tr>"
+               f"<table style='font-size:12px;margin-top:6px'>"
+               f"<tr><td>Weather base (API)</td><td><b>{x['api_t']:.1f} °C</b></td></tr>"
+               f"<tr><td>Urban offset (model)</td><td><b>{x['off']:+.1f} °C</b></td></tr>"
+               f"<tr><td>Air temp (final)</td><td><b>{x['t']:.1f} °C</b></td></tr>"
                f"<tr><td>Feels-like</td><td><b>{x['f']:.1f} °C</b></td></tr>"
-               f"<tr><td>UHI vs rural</td><td><b>{x['t'] - base_t:+.1f} °C</b></td></tr>"
-               f"<tr><td>Green / Built-up</td><td>{x['green']}% / {x['built']}%</td></tr>"
+               f"<tr><td>UHI vs rural (model)</td><td><b>{x['uhi_model']:+.1f} °C</b></td></tr>"
+               f"<tr><td>Green / Built-up</td><td>{x['green']}% / {x['built']}%{est}</td></tr>"
                f"<tr><td>Resilience</td><td>{x['ri']}/100</td></tr></table></div>")
         folium.CircleMarker([x["lat"], x["lon"]], radius=14 if x["name"] == ss.sel else 10, color="#fff", weight=2, fill=True,
                             fill_color=f"hsl({hue:.0f},80%,50%)", fill_opacity=0.9, tooltip=x["name"],
-                            popup=folium.Popup(pop, show=x["name"] == ss.sel, max_width=260)).add_to(m)
+                            popup=folium.Popup(pop, show=x["name"] == ss.sel, max_width=280)).add_to(m)
     folium.LayerControl().add_to(m)
     st_folium(m, height=470, use_container_width=True, key=f"map-{ss.sel}", returned_objects=[])
 
 # ---------- where urban heat differs ----------
-st.subheader("Where urban heat differs most (vs rural baseline)")
-u = pd.DataFrame({"Zone": [x["name"] for x in res], "UHI": [x["t"] - base_t for x in res]}).sort_values("UHI")
+st.subheader("Where urban heat differs most (model, vs rural baseline)")
+u = pd.DataFrame({"Zone": [x["name"] for x in res], "UHI": [x["uhi_model"] for x in res]}).sort_values("UHI")
 fig = go.Figure(go.Bar(x=u["UHI"], y=u["Zone"], orientation="h",
                        marker_color=["#c92a2a" if z == ss.sel else "#e8590c" if v > 0 else "#2e9e5b" for z, v in zip(u["Zone"], u["UHI"])]))
-fig.update_layout(height=max(320, 22 * len(u)), margin=dict(l=0, r=0, t=10, b=0), xaxis_title="°C above (+) / below (−) rural baseline")
+fig.update_layout(height=max(320, 22 * len(u)), margin=dict(l=0, r=0, t=10, b=0), xaxis_title="Modeled land-cover offset: °C above (+) / below (−) rural mean")
 st.plotly_chart(fig, use_container_width=True)
+st.caption("Land-cover signal only. The weather-grid difference between locations is excluded, so it is not part of this chart.")
 
 # ---------- forecast + selected area ----------
 f1, f2 = st.columns(2)
@@ -182,12 +196,16 @@ with f2:
     s = st.columns(4)
     s[0].metric("Air temp", f"{r['t']:.1f} °C")
     s[1].metric("Feels-like", f"{r['f']:.1f} °C")
-    s[2].metric("vs Cubbon Park", f"{r['t'] - pk['t']:+.1f} °C")
+    s[2].metric("Offset vs Cubbon Park (model)", f"{r['off'] - pk['off']:+.1f} °C")
     s[3].metric("Resilience", f"{r['ri']}/100")
     rn, rc = core.risk(r["f"])
     st.markdown(f"<span style='background:{rc};color:#fff;padding:2px 10px;border-radius:10px'>{rn}</span> "
-                f"Green {r['green']}% · Built-up {r['built']}% · Pop ≈ {r['pop']}k/km²", unsafe_allow_html=True)
-    st.markdown(f"**Urban heat island:** {r['t'] - base_t:+.1f} °C vs rural baseline ({base_t:.1f} °C, {len(rural)} rural zones).")
+                f"Green {r['green']}% · Built-up {r['built']}%{' (est.)' if r['est'] else ''} · Pop ≈ {r['pop']}k/km²", unsafe_allow_html=True)
+    st.markdown(f"**Breakdown:** weather base {r['api_t']:.1f} °C (real forecast) {r['off']:+.1f} °C urban offset (model) = **{r['t']:.1f} °C**")
+    st.markdown(f"**UHI vs rural (model):** {r['uhi_model']:+.1f} °C · incl. weather-grid difference: {r['uhi_total']:+.1f} °C "
+                f"(rural mean {base_t:.1f} °C, {n_rural} rural zones)")
+    if r["est"]:
+        st.caption("Land cover for this locality is estimated from its distance to the city core, not measured.")
     st.markdown("\n".join(f"- {t}" for t in actions(r)))
     st.link_button("Open in Google Maps satellite", f"https://www.google.com/maps/@{r['lat']},{r['lon']},16z/data=!3m1!1e3")
 

@@ -1,4 +1,10 @@
-"""Core service: zone data, Random Forest UHI model, weather feed, simulator."""
+"""Core service: zone data, Random Forest UHI model, weather feed, simulator.
+
+Data provenance (keep in mind when presenting numbers):
+  REAL      weather baseline (temperature, feels-like, humidity, wind) from Open-Meteo forecast
+  MODELED   urban offset predicted by the Random Forest (trained on SIMULATED samples)
+  ESTIMATED zone green / built-up / population values, and land cover for searched localities
+"""
 import math
 from datetime import datetime
 from functools import lru_cache
@@ -33,6 +39,17 @@ COOLING = {"trees": 0.6, "roofs": 0.5, "pavements": 0.3, "water": 0.4}
 
 def risk(feels):
     return next((n, c) for lim, n, c in RISK if feels < lim)
+
+
+def zone_kind(name):
+    """'rural' | 'reference' | 'searched' | 'urban' (used for baselines and city-wide averages)."""
+    if "(Rural)" in name:
+        return "rural"
+    if "(reference)" in name:
+        return "reference"
+    if "(searched)" in name:
+        return "searched"
+    return "urban"
 
 
 def dist_km(lat, lon):
@@ -70,15 +87,19 @@ def train():
 
 
 def _simulated_weather(n):
+    """Deterministic daily curve used when the weather API is unreachable (identical for every zone)."""
     h0 = datetime.now().hour
     hours = [(h0 + k) % 24 for k in range(24)]
     t = [26 + 5 * math.sin(math.pi * (h - 9) / 12) for h in hours]
-    one = dict(rh=65, wind=8, hours=hours, labels=[f"{h:02d}:00" for h in hours], t=t, a=[x + 1.5 for x in t])
+    one = dict(rh=65, wind=8, hours=hours, labels=[f"{h:02d}:00" for h in hours], t=t, a=[x + 1.5 for x in t],
+               grid_lat=None, grid_lon=None, elevation=None)
     return [one] * n
 
 
 def fetch_weather(zones):
-    """Open-Meteo forecast per zone. Returns (mode, data); falls back to simulation."""
+    """Open-Meteo forecast per zone. Returns (mode, data); falls back to simulation.
+    Each item also keeps the grid cell actually used (grid_lat/grid_lon/elevation) so you can
+    check which zones share the same weather cell."""
     try:
         r = requests.get("https://api.open-meteo.com/v1/forecast", timeout=8, params={
             "latitude": ",".join(str(z[1]) for z in zones), "longitude": ",".join(str(z[2]) for z in zones),
@@ -94,7 +115,8 @@ def fetch_weather(zones):
             sl = slice(s, s + 24)
             out.append(dict(rh=cur["relative_humidity_2m"], wind=cur["wind_speed_10m"],
                             hours=[int(t[11:13]) for t in times[sl]], labels=[t[11:16] for t in times[sl]],
-                            t=x["hourly"]["temperature_2m"][sl], a=x["hourly"]["apparent_temperature"][sl]))
+                            t=x["hourly"]["temperature_2m"][sl], a=x["hourly"]["apparent_temperature"][sl],
+                            grid_lat=x.get("latitude"), grid_lon=x.get("longitude"), elevation=x.get("elevation")))
         return "Live API", out
     except Exception:
         return "Simulation Fallback", _simulated_weather(len(zones))
@@ -106,6 +128,12 @@ def resilience(feels, green, pop):
 
 
 def analyse(zones, wx):
+    """Per zone: final = REAL API baseline + MODELED urban offset.
+    Keys added for transparency:
+      api_t / api_f  real baseline now        off  modeled offset now
+      uhi_model      offset minus mean rural offset (land-cover signal only)
+      uhi_total      final temp minus mean rural temp (also contains weather-grid differences)
+      kind, est      zone type; est=True when land cover was estimated (searched localities)"""
     model = train()["model"]
     out = []
     for (name, lat, lon, g, b, p), w in zip(zones, wx):
@@ -114,9 +142,18 @@ def analyse(zones, wx):
         mult = np.array([1.3 if (h < 7 or h >= 19) else 1.0 for h in w["hours"]]) * (1 - min(w["wind"], 20) / 40)
         off = np.clip(model.predict(X), -2.5, 3.5) * mult
         t, f = np.array(w["t"]) + off, np.array(w["a"]) + off
-        out.append(dict(name=name, lat=lat, lon=lon, green=g, built=b, pop=p, dist=d, t=float(t[0]), f=float(f[0]),
-                        off=float(off[0]), labels=w["labels"], ser_t=t.tolist(), ser_f=f.tolist(),
-                        peak=float(f.max()), ri=resilience(float(f[0]), g, p)))
+        out.append(dict(name=name, lat=lat, lon=lon, green=g, built=b, pop=p, dist=d,
+                        api_t=float(w["t"][0]), api_f=float(w["a"][0]), rh=w["rh"], wind=w["wind"],
+                        grid_lat=w.get("grid_lat"), grid_lon=w.get("grid_lon"), elevation=w.get("elevation"),
+                        t=float(t[0]), f=float(f[0]), off=float(off[0]), labels=w["labels"],
+                        ser_t=t.tolist(), ser_f=f.tolist(), peak=float(f.max()), ri=resilience(float(f[0]), g, p),
+                        kind=zone_kind(name), est=zone_kind(name) == "searched"))
+    rural = [z for z in out if z["kind"] == "rural"]
+    r_off = float(np.mean([z["off"] for z in rural])) if rural else 0.0
+    r_t = float(np.mean([z["t"] for z in rural])) if rural else float(np.mean([z["t"] for z in out]))
+    for z in out:
+        z["uhi_model"] = z["off"] - r_off
+        z["uhi_total"] = z["t"] - r_t
     return out
 
 
