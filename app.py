@@ -140,11 +140,12 @@ with st.expander("Model Performance & Data Sources"):
         "- **Estimated:** zone green, built-up and population values; LST / NDVI / NDBI are proxies from land cover. "
         "Searched localities get land cover estimated from distance to the city core.")
 
-top, kpi, alert, live_c = st.container(), st.container(), st.container(), st.container()
+top, daybar, kpi, alert, live_c = (st.container() for _ in range(5))
 c_map, c_tbl = st.columns([3, 2])
 
 # ---------- zone ranking (processed first so every panel reads one selection) ----------
 df = pd.DataFrame([{"Zone": r["name"], "Temp °C": round(r["t"], 1), "Feels °C": round(r["f"], 1),
+                    "Tomorrow max °C": round(r["daily"]["tomorrow"]["tmax"], 1) if "tomorrow" in r["daily"] else None,
                     "Base °C (API)": round(r["api_t"], 1), "UHI vs rural °C (model)": round(r["uhi_model"], 1),
                     "Risk": core.risk(r["f"])[0], "Resilience": r["ri"]} for r in res])
 rank = df.sort_values("Temp °C", ascending=False).reset_index(drop=True)
@@ -176,6 +177,48 @@ with top:
 
 r = next(x for x in res if x["name"] == ss.sel)
 
+# ---------- yesterday / today / tomorrow for the selected area ----------
+def day_card(title, d, ref, ref_label, border, bg, big=False):
+    rn, rc = core.risk(d["fmax"])
+    delta = f"<div style='font-size:13px;margin-top:4px'>{d['tmax'] - ref['tmax']:+.1f} °C vs {ref_label} (max)</div>" if ref else ""
+    return (f"<div style='border:{3 if big else 1}px solid {border};background:{bg};border-radius:12px;padding:{16 if big else 12}px'>"
+            f"<div style='font-size:{15 if big else 13}px;font-weight:700;letter-spacing:.5px'>{title}</div>"
+            f"<div style='color:#667;font-size:12px'>{d['date']}</div>"
+            f"<div style='font-size:{36 if big else 26}px;font-weight:700;margin:4px 0'>{d['tmax']:.1f} °C</div>"
+            f"<div style='font-size:13px'>max air · min {d['tmin']:.1f} · avg {d['tavg']:.1f}</div>"
+            f"<div style='font-size:13px;margin:4px 0'>Peak feels-like <b>{d['fmax']:.1f} °C</b> at {d['peak_time']}</div>"
+            f"<span style='background:{rc};color:#fff;padding:2px 10px;border-radius:10px;font-size:12px'>{rn}</span>{delta}</div>")
+
+
+with daybar:
+    dly = r["daily"]
+    st.subheader(f"Yesterday · Today · Tomorrow: {r['name']}")
+    if len(dly) < 3:
+        st.info("Daily comparison is not available for this area right now.")
+    else:
+        yd, td, tm = dly["yesterday"], dly["today"], dly["tomorrow"]
+        trn, trc = core.risk(tm["fmax"])
+        c1, c2, c3 = st.columns([1, 1, 1.5])
+        c1.markdown(day_card("YESTERDAY", yd, None, "", "#adb5bd", "#f8f9fa"), unsafe_allow_html=True)
+        c2.markdown(day_card("TODAY", td, yd, "yesterday", "#1971c2", "#eef5fd"), unsafe_allow_html=True)
+        c3.markdown(day_card("TOMORROW · KEY OUTLOOK", tm, td, "today", trc, trc + "22", big=True), unsafe_allow_html=True)
+        advice = {"Comfortable": "No special precautions.", "Caution": "Hydrate often and limit long midday exposure.",
+                  "Extreme caution": "Avoid outdoor work 12–4 pm; protect children and older adults.",
+                  "Danger": "Heat-stroke risk: stay indoors in the afternoon and use cooling centres."}[trn]
+        msg = (f"**Tomorrow in {r['name']}:** max {tm['tmax']:.1f} °C ({tm['tmax'] - td['tmax']:+.1f} °C vs today), "
+               f"peak feels-like {tm['fmax']:.1f} °C around {tm['peak_time']}. **{trn}.** {advice}")
+        (st.error if trn in ("Danger", "Extreme caution") else st.warning if trn == "Caution" else st.success)(msg)
+        with st.expander("Hourly chart: yesterday, today and tomorrow"):
+            s3 = r["series_3d"]
+            x = pd.to_datetime(s3["labels"])
+            fig = go.Figure([go.Scatter(x=x, y=s3["t"], name="Air temp °C", line_color="#e8590c"),
+                             go.Scatter(x=x, y=s3["f"], name="Feels-like °C", line_color="#1971c2")])
+            fig.add_vrect(x0=pd.Timestamp(tm["date"]), x1=pd.Timestamp(tm["date"]) + pd.Timedelta(hours=23), fillcolor=trc,
+                          opacity=0.12, line_width=0, annotation_text="Tomorrow", annotation_position="top left")
+            fig.update_layout(height=300, margin=dict(l=0, r=0, t=10, b=0), legend=dict(orientation="h", y=-0.2))
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Yesterday is weather-model data, not a station observation. The urban offset is modeled and the same wind and humidity are assumed for all three days.")
+
 # ---------- KPIs (urban zones only, so searches, rural towns and the park do not shift them) ----------
 uhot = max(urban, key=lambda x: x["t"])
 ucool = min(urban, key=lambda x: x["t"])
@@ -187,7 +230,10 @@ with kpi:
     k[3].metric("Peak feels-like (24 h)", f"{max(x['peak'] for x in urban):.1f} °C")
 with alert:
     top3 = sorted(urban, key=lambda x: -x["t"])[:3]
-    st.warning("**Hotspot alert:** " + " · ".join(f"{x['name']} {x['t']:.1f} °C" for x in top3))
+    st.warning("**Hotspot alert (now):** " + " · ".join(f"{x['name']} {x['t']:.1f} °C" for x in top3))
+    tom = sorted([x for x in urban if "tomorrow" in x["daily"]], key=lambda x: -x["daily"]["tomorrow"]["tmax"])[:3]
+    if tom:
+        st.error("**Tomorrow's hottest urban zones:** " + " · ".join(f"{x['name']} {x['daily']['tomorrow']['tmax']:.1f} °C" for x in tom))
 
 # ---------- live ground sensor ----------
 sd = fetch("/api/sensor/latest", 0.6)

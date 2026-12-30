@@ -6,7 +6,7 @@ Data provenance (keep in mind when presenting numbers):
   ESTIMATED zone green / built-up / population values, and land cover for searched localities
 """
 import math
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 
 import numpy as np
@@ -88,11 +88,16 @@ def train():
 
 def _simulated_weather(n):
     """Deterministic daily curve used when the weather API is unreachable (identical for every zone)."""
-    h0 = datetime.now().hour
+    now = datetime.now()
+    h0 = now.hour
     hours = [(h0 + k) % 24 for k in range(24)]
     t = [26 + 5 * math.sin(math.pi * (h - 9) / 12) for h in hours]
+    start = datetime(now.year, now.month, now.day) - timedelta(days=1)  # yesterday 00:00 .. tomorrow 23:00
+    times = [(start + timedelta(hours=k)).strftime("%Y-%m-%dT%H:00") for k in range(72)]
+    all_t = [26 + 5 * math.sin(math.pi * ((k % 24) - 9) / 12) for k in range(72)]
     one = dict(rh=65, wind=8, hours=hours, labels=[f"{h:02d}:00" for h in hours], t=t, a=[x + 1.5 for x in t],
-               grid_lat=None, grid_lon=None, elevation=None)
+               grid_lat=None, grid_lon=None, elevation=None,
+               all_times=times, all_t=all_t, all_a=[x + 1.5 for x in all_t], today=now.strftime("%Y-%m-%d"))
     return [one] * n
 
 
@@ -104,7 +109,7 @@ def fetch_weather(zones):
         r = requests.get("https://api.open-meteo.com/v1/forecast", timeout=8, params={
             "latitude": ",".join(str(z[1]) for z in zones), "longitude": ",".join(str(z[2]) for z in zones),
             "current": "relative_humidity_2m,wind_speed_10m", "hourly": "temperature_2m,apparent_temperature",
-            "forecast_days": 2, "timezone": "Asia/Kolkata"})
+            "past_days": 1, "forecast_days": 2, "timezone": "Asia/Kolkata"})
         r.raise_for_status()
         raw = r.json()
         raw = raw if isinstance(raw, list) else [raw]
@@ -116,7 +121,9 @@ def fetch_weather(zones):
             out.append(dict(rh=cur["relative_humidity_2m"], wind=cur["wind_speed_10m"],
                             hours=[int(t[11:13]) for t in times[sl]], labels=[t[11:16] for t in times[sl]],
                             t=x["hourly"]["temperature_2m"][sl], a=x["hourly"]["apparent_temperature"][sl],
-                            grid_lat=x.get("latitude"), grid_lon=x.get("longitude"), elevation=x.get("elevation")))
+                            grid_lat=x.get("latitude"), grid_lon=x.get("longitude"), elevation=x.get("elevation"),
+                            all_times=times, all_t=x["hourly"]["temperature_2m"], all_a=x["hourly"]["apparent_temperature"],
+                            today=cur["time"][:10]))
         return "Live API", out
     except Exception:
         return "Simulation Fallback", _simulated_weather(len(zones))
@@ -125,6 +132,18 @@ def fetch_weather(zones):
 def resilience(feels, green, pop):
     v = 0.5 * min(max((feels - 24) / 14, 0), 1) + 0.3 * pop / 20 + 0.2 * (1 - min(green, 100) / 100)
     return round(100 * (1 - v))
+
+
+def _clean(v):
+    """Fill missing (None) hourly values from the nearest neighbour so the model never sees NaN."""
+    a = [None if x is None else float(x) for x in v]
+    last = next((x for x in a if x is not None), 0.0)
+    for i, x in enumerate(a):
+        if x is None:
+            a[i] = last
+        else:
+            last = x
+    return np.array(a)
 
 
 def analyse(zones, wx):
@@ -142,7 +161,23 @@ def analyse(zones, wx):
         mult = np.array([1.3 if (h < 7 or h >= 19) else 1.0 for h in w["hours"]]) * (1 - min(w["wind"], 20) / 40)
         off = np.clip(model.predict(X), -2.5, 3.5) * mult
         t, f = np.array(w["t"]) + off, np.array(w["a"]) + off
-        out.append(dict(name=name, lat=lat, lon=lon, green=g, built=b, pop=p, dist=d,
+        daily, s3 = {}, None
+        if w.get("all_times"):  # yesterday / today / tomorrow summaries (model offset applied to every hour)
+            at, aa = _clean(w["all_t"]), _clean(w["all_a"])
+            hrs = [int(x[11:13]) for x in w["all_times"]]
+            mu = np.array([1.3 if (h < 7 or h >= 19) else 1.0 for h in hrs]) * (1 - min(w["wind"], 20) / 40)
+            oa = np.clip(model.predict(np.array([land_features(g, b, v, w["rh"], d) for v in at])), -2.5, 3.5) * mu
+            ta, fa = at + oa, aa + oa
+            today = date.fromisoformat(w["today"])
+            for key, dd in (("yesterday", today - timedelta(days=1)), ("today", today), ("tomorrow", today + timedelta(days=1))):
+                ix = [i for i, x in enumerate(w["all_times"]) if x[:10] == dd.isoformat()]
+                if ix:
+                    pk = ix[int(np.argmax(fa[ix]))]
+                    daily[key] = dict(date=dd.isoformat(), tmax=float(ta[ix].max()), tmin=float(ta[ix].min()),
+                                      tavg=float(ta[ix].mean()), fmax=float(fa[ix].max()),
+                                      peak_time=w["all_times"][pk][11:16], api_tmax=float(at[ix].max()))
+            s3 = dict(labels=w["all_times"], t=ta.tolist(), f=fa.tolist())
+        out.append(dict(name=name, daily=daily, series_3d=s3, lat=lat, lon=lon, green=g, built=b, pop=p, dist=d,
                         api_t=float(w["t"][0]), api_f=float(w["a"][0]), rh=w["rh"], wind=w["wind"],
                         grid_lat=w.get("grid_lat"), grid_lon=w.get("grid_lon"), elevation=w.get("elevation"),
                         t=float(t[0]), f=float(f[0]), off=float(off[0]), labels=w["labels"],
